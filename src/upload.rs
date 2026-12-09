@@ -238,8 +238,8 @@ async fn upload_media_with_retry_dyn<'a>(
         let mut retry_with_fresh_auth = false;
 
         for host in &media_conn.hosts {
-            let mut offset: u64 = 0;
-            let mut file_offset: Option<u64> = None;
+            let offset: u64 = 0;
+            let file_offset: Option<u64> = None;
 
             // For large files, check whether the upload already exists or can be
             // resumed. Matches WA Web's _checkIfAlreadyUploaded flow.
@@ -260,18 +260,13 @@ async fn upload_media_with_retry_dyn<'a>(
                                 media_key_timestamp,
                             ));
                         }
+                        // Resuming the tail after a dropped connection made the
+                        // server reject the whole file with 415 BAD_CHECKSUM on a
+                        // slow proxied route, so a partial upload starts over.
                         UploadExistsResult::Resume { byte_offset } => {
-                            if byte_offset >= ciphertext_len {
-                                log::warn!(
-                                    "Server resume offset {byte_offset} exceeds data length {ciphertext_len}; uploading from start"
-                                );
-                            } else {
-                                log::info!(
-                                    "Resuming upload from byte {byte_offset}/{ciphertext_len}"
-                                );
-                                offset = byte_offset;
-                                file_offset = Some(byte_offset);
-                            }
+                            log::info!(
+                                "Server has {byte_offset}/{ciphertext_len} bytes; uploading from start"
+                            );
                         }
                         UploadExistsResult::NotFound => {}
                     }
@@ -780,10 +775,10 @@ mod tests {
         );
     }
 
-    /// Above the threshold, a server `resume=<offset>` must drive `send_body` to
-    /// upload only the tail (`file_offset` in the URL, `remaining = len - offset`).
+    /// Above the threshold, a server `resume=<offset>` must not resume: the whole
+    /// file goes again, without `file_offset`.
     #[tokio::test]
-    async fn resumable_upload_sends_tail_from_offset() {
+    async fn partial_upload_on_server_uploads_whole_file() {
         let total: u64 = 6 * 1024 * 1024;
         let offset: u64 = 1024 * 1024;
         let conn = media_conn("auth", &["cdn1.example.com"]);
@@ -828,9 +823,9 @@ mod tests {
         .expect("resumable upload should succeed");
 
         let (url, sent_offset, remaining) = captured.lock().await.clone().unwrap();
-        assert_eq!(sent_offset, offset);
-        assert_eq!(remaining, total - offset);
-        assert!(url.contains(&format!("file_offset={offset}")), "url: {url}");
+        assert_eq!(sent_offset, 0);
+        assert_eq!(remaining, total);
+        assert!(!url.contains("file_offset="), "url: {url}");
         // Sidecar must survive into the response.
         assert_eq!(result.streaming_sidecar.as_deref(), Some(&[1u8, 2, 3][..]));
     }
